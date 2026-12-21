@@ -90,7 +90,7 @@ function connect(){
  ws.onerror=()=>{};
  ws.onclose=e=>{
  if(ws!==socket||!active)return;ready=false;$('share').disabled=true;
- if(e.code===1008||e.code===1007||e.code===1003||retries>=4){stop();status('Connection ended ('+e.code+'). Check model access, key and free quota before retrying.');return}
+ if(e.code===1008||e.code===1007||e.code===1003||retries>=4){const reason=(e.reason||'No reason supplied').split(key.value.trim()).join('[redacted]');stop();status('Connection ended ('+e.code+'): '+reason);return}
  retries++;status('Reconnecting ('+retries+'/4)…');retryTimer=setTimeout(connect,Math.min(1000*2**retries,10000));
  };
 }
@@ -128,3 +128,4 @@ $('start').onclick=start;$('stop').onclick=stop;$('share').onclick=share;$('unsh
 window.addEventListener('pagehide',stop);
 </script>
 </html>
+
