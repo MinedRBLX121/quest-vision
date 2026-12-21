@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quest Vision</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111827;color:#e5e7eb;font:18px system-ui,sans-serif}main{max-width:760px;margin:auto;padding:24px}h1{margin:0;color:#fff}p{line-height:1.5}section{background:#1f2937;padding:20px;border-radius:16px;margin:16px 0}label{display:block;margin:12px 0 6px}input,select,button{font:inherit;border-radius:10px;padding:12px;border:1px solid #64748b}input,select{width:100%;background:#111827;color:white}button{background:#67e8f9;color:#10212a;cursor:pointer;margin:6px 4px 6px 0;font-weight:600}button:disabled{opacity:.45;cursor:default}#status{padding:12px;background:#0f172a;border-radius:10px;overflow-wrap:anywhere}video{width:100%;max-height:240px;background:#111827;border-radius:8px}small{color:#a8b6cb}#log{white-space:pre-wrap;max-height:180px;overflow:auto;font-size:15px}
+</style>
+<main>
+<h1>Quest Vision</h1>
+<p>Talk to Gemini and share a screen where your browser permits it.</p>
+<section>
+<label for="key">Gemini API key</label>
+<input id="key" type="password" autocomplete="off" placeholder="Paste your key">
+<small>Use a key from a project with billing disabled. This page keeps it in memory only and sends it to Google.</small>
+<label for="model">Live model</label>
+<select id="model"><option value="gemini-4-live">Gemini 4 Live</option><option value="gemini-live-1">Gemini Live 1</option></select>
+<button id="start">Start voice</button><button id="stop" disabled>Stop everything</button>
+</section>
+<section>
+<button id="share" disabled>Share screen</button><button id="unshare" disabled>Stop sharing</button>
+<video id="preview" autoplay muted playsinline hidden></video>
+<p id="status" role="status">Ready. Screen capture depends on browser support.</p>
+<div id="log" aria-live="polite"></div>
+</section>
+<small>Experimental. Google quotas apply. Screen capture may only offer browser content, and Quest may suspend the page during games. Stop sharing before opening private screens.</small>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let socket,ctx,mic,node,source,screen,timer,retryTimer,handle,active=false,ready=false,playAt=0,playing=new Set(),frameBusy=false,retries=0;
+const status=s=>$('status').textContent=s;
+function log(s){$('log').textContent=($('log').textContent+s+'\n').slice(-5000);$('log').scrollTop=1e6}
+function send(o){if(socket?.readyState===WebSocket.OPEN)socket.send(JSON.stringify(o))}
+function encode(bytes){let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(s)}
+function clearPlayback(){for(const p of playing){try{p.stop()}catch{}}playing.clear();playAt=0}
+function play(data){
+ if(!ctx)return;
+ const raw=atob(data),bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
+ const samples=new Int16Array(bytes.buffer,0,Math.floor(bytes.byteLength/2));
+ const b=ctx.createBuffer(1,samples.length,24000),out=b.getChannelData(0);
+ for(let i=0;i<out.length;i++)out[i]=samples[i]/32768;
+ const p=ctx.createBufferSource();p.buffer=b;p.connect(ctx.destination);
+ playAt=Math.max(ctx.currentTime+.03,playAt);p.start(playAt);playAt+=b.duration;
+ playing.add(p);p.onended=()=>playing.delete(p);
+}
+const workletCode=`
+class Capture extends AudioWorkletProcessor {
+ constructor(){super();this.buf=[];this.phase=0;this.sum=0;this.count=0}
+ process(inputs){const a=inputs[0]?.[0];if(!a)return true;
+ for(const v of a){this.sum+=v;this.count++;this.phase+=16000;
+ if(this.phase>=sampleRate){this.buf.push(Math.max(-32768,Math.min(32767,Math.round(this.sum/this.count*32767))));this.phase-=sampleRate;this.sum=0;this.count=0;
+ if(this.buf.length>=320){const b=new Int16Array(this.buf);this.port.postMessage(b.buffer,[b.buffer]);this.buf=[]}}}
+ return true}
+}registerProcessor('capture',Capture);`;
+async function start(){
+ if(!$('key').value.trim()){status('Enter a Gemini API key first.');return}
+ if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){status('Microphone requires a secure HTTPS page.');return}
+ active=true;retries=0;handle=null;$('start').disabled=true;$('stop').disabled=false;
+ try{
+ ctx=new AudioContext();await ctx.resume();
+ mic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+ const url=URL.createObjectURL(new Blob([workletCode],{type:'text/javascript'}));
+ try{await ctx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
+ source=ctx.createMediaStreamSource(mic);node=new AudioWorkletNode(ctx,'capture');
+ node.port.onmessage=e=>{if(ready)send({realtimeInput:{audio:{data:encode(new Uint8Array(e.data)),mimeType:'audio/pcm;rate=16000'}}})};
+ source.connect(node);const silent=ctx.createGain();silent.gain.value=0;node.connect(silent);silent.connect(ctx.destination);
+ connect();
+ }catch(e){stop();status('Could not start microphone or audio: '+e.message)}
+}
+function connect(){
+ if(!active)return;
+ status('Connecting to Google…');
+ const key=$('key').value.trim();
+ socket=new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key='+encodeURIComponent(key));
+ const ws=socket;
+ ws.onopen=()=>send({setup:{model:'models/'+$('model').value,generationConfig:{responseModalities:['AUDIO']},systemInstruction:{parts:[{text:'You are a helpful voice companion. Give short spoken answers. Describe only what is visible in the shared frames.'}]},contextWindowCompression:{slidingWindow:{}},sessionResumption:handle?{handle}:{}}});
+ ws.onmessage=async e=>{
+ if(ws!==socket||!active)return;
+ try{
+ const raw=typeof e.data==='string'?e.data:await e.data.text();const m=JSON.parse(raw);
+ if(m.error){stop();status('Google rejected the session: '+(m.error.message||'Check key and quota'));return}
+ if(m.setupComplete!==undefined){ready=true;retries=0;$('share').disabled=false;status(screen?'Connected · sharing frames':'Connected · listening');log('Voice connected.')}
+ if(m.sessionResumptionUpdate?.resumable&&m.sessionResumptionUpdate.newHandle)handle=m.sessionResumptionUpdate.newHandle;
+ const c=m.serverContent;
+ if(c?.interrupted)clearPlayback();
+ for(const p of c?.modelTurn?.parts||[]){if(p.inlineData?.mimeType?.startsWith('audio/pcm'))play(p.inlineData.data);if(p.text)log(p.text)}
+ if(m.goAway){ready=false;log('Reconnecting session…');ws.close(1000,'Reconnect')}
+ }catch(err){log('Message error: '+err.message)}
+ };
+ ws.onerror=()=>{};
+ ws.onclose=e=>{
+ if(ws!==socket||!active)return;ready=false;$('share').disabled=true;
+ if(e.code===1008||e.code===1007||e.code===1003||retries>=4){stop();status('Connection ended ('+e.code+'). Check model access, key and free quota before retrying.');return}
+ retries++;status('Reconnecting ('+retries+'/4)…');retryTimer=setTimeout(connect,Math.min(1000*2**retries,10000));
+ };
+}
+async function share(){
+ if(!navigator.mediaDevices?.getDisplayMedia){status('This browser does not expose screen capture.');return}
+ try{
+ const s=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
+ if(!active){s.getTracks().forEach(t=>t.stop());return}
+ if(screen)unshare();screen=s;$('preview').srcObject=s;$('preview').hidden=false;
+ $('preview').play().catch(()=>{});s.getVideoTracks()[0].onended=unshare;
+ $('unshare').disabled=false;$('share').disabled=true;status('Sharing a frame about once per second.');
+ timer=setInterval(captureFrame,1000);
+ }catch(e){status('Screen sharing unavailable or cancelled: '+e.message)}
+}
+const canvas=document.createElement('canvas'),g=canvas.getContext('2d');
+function captureFrame(){
+ const v=$('preview');if(!ready||!screen||!v.videoWidth||v.readyState<2)return;
+ const scale=Math.min(1,768/v.videoWidth);canvas.width=Math.round(v.videoWidth*scale);canvas.height=Math.round(v.videoHeight*scale);
+ g.drawImage(v,0,0,canvas.width,canvas.height);
+ const data=canvas.toDataURL('image/jpeg',.7).split(',')[1];
+ send({realtimeInput:{video:{mimeType:'image/jpeg',data}}});
+}
+function unshare(){
+ clearInterval(timer);if(screen){screen.getTracks().forEach(t=>{t.onended=null;t.stop()});screen=null}
+ $('preview').srcObject=null;$('preview').hidden=true;$('unshare').disabled=true;$('share').disabled=!ready;
+ if(active)status('Screen sharing stopped.');
+}
+function stop(){
+ active=false;ready=false;clearTimeout(retryTimer);unshare();clearPlayback();
+ if(socket){socket.close(1000,'User stopped');socket=null}
+ mic?.getTracks().forEach(t=>t.stop());node?.disconnect();source?.disconnect();if(ctx){ctx.close().catch(()=>{});ctx=null}
+ handle=null;$('start').disabled=false;$('stop').disabled=true;$('share').disabled=true;status('Stopped.');
+}
+$('start').onclick=start;$('stop').onclick=stop;$('share').onclick=share;$('unshare').onclick=unshare;
+window.addEventListener('pagehide',stop);
+</script>
+</html>
