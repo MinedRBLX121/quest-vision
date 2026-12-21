@@ -73,13 +73,14 @@ function connect(){
  const key=$('key').value.trim();
  socket=new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key='+encodeURIComponent(key));
  const ws=socket;
+ const deadline=setTimeout(()=>{if(ws===socket && active && !ready){active=false;ws.close();stop();status('Google did not complete the connection within 20 seconds. Check your key or try another model.')}},20000);
  ws.onopen=()=>send({setup:{model:'models/'+$('model').value,generationConfig:{responseModalities:['AUDIO']},systemInstruction:{parts:[{text:'You are a helpful voice companion. Give short spoken answers. Describe only what is visible in the shared frames.'}]},contextWindowCompression:{slidingWindow:{}},sessionResumption:handle?{handle}:{}}});
  ws.onmessage=async e=>{
  if(ws!==socket||!active)return;
  try{
  const raw=typeof e.data==='string'?e.data:await e.data.text();const m=JSON.parse(raw);
  if(m.error){stop();status('Google rejected the session: '+(m.error.message||'Check key and quota'));return}
- if(m.setupComplete!==undefined){ready=true;retries=0;$('share').disabled=false;status(screen?'Connected · sharing frames':'Connected · listening');log('Voice connected.')}
+ if(m.setupComplete!==undefined){clearTimeout(deadline);ready=true;retries=0;$('share').disabled=false;status(screen?'Connected · sharing frames':'Connected · listening');log('Voice connected.')}
  if(m.sessionResumptionUpdate?.resumable&&m.sessionResumptionUpdate.newHandle)handle=m.sessionResumptionUpdate.newHandle;
  const c=m.serverContent;
  if(c?.interrupted)clearPlayback();
@@ -88,9 +89,10 @@ function connect(){
  }catch(err){log('Message error: '+err.message)}
  };
  ws.onerror=()=>{};
- ws.onclose=e=>{
+ ws.onclose=e=>{ 
+ clearTimeout(deadline);
  if(ws!==socket||!active)return;ready=false;$('share').disabled=true;
- if(e.code===1008||e.code===1007||e.code===1003||retries>=4){const reason=(e.reason||'No reason supplied').split(key.value.trim()).join('[redacted]');stop();status('Connection ended ('+e.code+'): '+reason);return}
+ if(e.code===1008||e.code===1007||e.code===1003||retries>=4){const reason=(e.reason||'No reason supplied').split(key).join('[redacted]');stop();status('Connection ended ('+e.code+'): '+reason);return}
  retries++;status('Reconnecting ('+retries+'/4)…');retryTimer=setTimeout(connect,Math.min(1000*2**retries,10000));
  };
 }
@@ -128,4 +130,5 @@ $('start').onclick=start;$('stop').onclick=stop;$('share').onclick=share;$('unsh
 window.addEventListener('pagehide',stop);
 </script>
 </html>
+
 
